@@ -49,13 +49,13 @@ const KeyDashboard = "dashboard.v1"
 // service allowlists keys, it does not define what they contain.
 const KeyValuation = pricefresh.SettingKey
 
-// KeyBurn holds the monthly spending figure set by hand. Its value is a money
-// number another service acts on, so it is a key whose shape is checked at the
-// write.
+// KeyBurn held a monthly spending figure set by hand, whose place the budget of a
+// portfolio has taken. It may be read, and cleared with an empty object; writing a
+// figure is refused, so that a client that still does hears it is of no effect.
 const KeyBurn = burn.SettingKey
 
-// KeyMarks holds which portfolios count in a person's own figures. Its shape is
-// checked for the same reason; SetPortfolioMarks of the portfolio service writes it.
+// KeyMarks holds which portfolios count in a person's own figures. Another service
+// makes money figures of it, so its shape is checked at the write; SetPortfolioMarks of the portfolio service writes it.
 const KeyMarks = marks.SettingKey
 
 // knownKeys is the set a caller may write. Without it this is an unbounded
@@ -113,12 +113,14 @@ func (h *Handler) SetSetting(ctx context.Context, req *connect.Request[apiv1.Set
 	}
 	switch key {
 	case KeyBurn:
-		_, err = burn.ParseOverride([]byte(req.Msg.Value))
+		if burn.OldFigure([]byte(req.Msg.Value)) != "" {
+			return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New(
+				"a monthly figure is no longer set by hand and nothing was written: set a budget on a portfolio (SetBudget), or write {} here to drop an old figure"))
+		}
 	case KeyMarks:
-		_, err = marks.Parse([]byte(req.Msg.Value))
-	}
-	if err != nil {
-		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+		if _, err := marks.Parse([]byte(req.Msg.Value)); err != nil {
+			return nil, connect.NewError(connect.CodeInvalidArgument, err)
+		}
 	}
 
 	stored, err := h.store.SetUserSetting(ctx, &entity.UserSetting{

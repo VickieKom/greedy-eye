@@ -227,20 +227,19 @@ func TestValuationSettingRoundTrips(t *testing.T) {
 		"what this service stores is what the valuation package reads back")
 }
 
-// TestSetSetting_BurnIsCheckedAtTheWrite: the burn override is a money figure
-// another service acts on, so a broken one is refused here and not found later.
-func TestSetSetting_BurnIsCheckedAtTheWrite(t *testing.T) {
+// A client that still sets the monthly figure by hand hears that it is of no
+// effect, and what was stored stays until its owner clears it.
+func TestSetSetting_BurnIsOnlyCleared(t *testing.T) {
 	h, fake := newHandler(t)
 	ctx := asUser(alice)
-
-	_, err := set(ctx, h, KeyBurn, `{"monthly_amount":"2500"}`)
-	assert.Equal(t, connect.CodeInvalidArgument, connect.CodeOf(err), "no currency")
-	assert.Empty(t, fake.rows)
-
-	for _, value := range []string{`{"monthly_amount":"2500","currency":"USD"}`, `{}`} {
-		_, err = set(ctx, h, KeyBurn, value)
-		require.NoError(t, err, value)
+	for _, value := range []string{`{"monthly_amount":"2500","currency":"USD"}`, `{"monthly_amount":"2500"}`, `null`} {
+		_, err := set(ctx, h, KeyBurn, value)
+		assert.Equal(t, connect.CodeFailedPrecondition, connect.CodeOf(err), value)
+		assert.ErrorContains(t, err, "SetBudget")
 	}
+	assert.Empty(t, fake.rows)
+	_, err := set(ctx, h, KeyBurn, `{}`)
+	require.NoError(t, err)
 }
 
 func TestSetSetting_MarksAreCheckedAtTheWrite(t *testing.T) {

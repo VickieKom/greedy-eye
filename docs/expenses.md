@@ -156,10 +156,9 @@ The notes name them. All are left out when nothing is valued at par.
 
 ## Reporting the burn
 
-`eye_get_burn` returns the observed monthly average and the figure set by hand,
-and `source` names the one that applies. The observed one averages the
-**covered** months among the last six complete ones, without one-off spends; it
-needs at least three.
+`eye_get_burn` returns the observed monthly average: that of the **covered**
+months among the last six complete ones, without one-off spends. It needs at
+least three. What the user means to spend is a budget, below.
 
 - **Never quote a burn alone.** Give with it the covered months, the unclassified
   share, the accounts in `unread` and the `skipped_movements`, whose spending is
@@ -169,12 +168,28 @@ needs at least three.
   unknown and why. Do not work one out from the months.
 - A month that is not covered is left out of the average, and `gaps` says why.
   Its value is incomplete.
-- A figure set by hand applies whenever it is set. If its currency has no rate,
-  the burn is `UNKNOWN`: the observed average does not stand in for it.
+- A monthly figure set by hand in an earlier version applies no longer. While one
+  is stored, a warning names it: offer to set it as the budget of a portfolio.
 
-`eye_set_manual_burn` sets that figure (`monthly_amount` with `currency`) or
-removes it (`clear=true`). The number has to come from the user. The plan shows
-the current and the new value; the old one is not kept. It needs
+## Budgets
+
+A budget is what one portfolio is meant to spend in a calendar month (UTC), in a
+currency of its own. It is a guide and stops nothing. `eye_get_budget` says how it
+stands in a `month`: the plan, what was spent and what is left. Everybody who sees
+the portfolio is given the same figures.
+
+- **Never quote what is left alone.** `budget_note` says what may be missing from
+  the spending and what in it may be none, and whether the month is over.
+- A past month is set against the budget of today. Earlier budgets are not kept.
+- Unclassified outflows count as spent, so classifying a transfer gives the money
+  back. One-off spends are shown apart and use up nothing.
+- `left_value_human` is negative when the budget is overspent.
+- `has_budget` false means that none is set. It is not a budget of zero.
+
+`eye_set_budget` sets it (`monthly_amount` with `currency`) or removes it
+(`remove=true`), on a portfolio of the user's own or one they may edit. The number
+has to come from the user. The plan shows the current and the new budget; the
+current one is not kept. It needs
 `ENABLE_MUTATIONS=true` like the other write tools.
 
 ## Planned expenses and the forecast
@@ -219,6 +234,11 @@ move its date.
 - **Never quote a length alone.** Give with it the burn and its covered months,
   the price coverage (`coverage_note`) and `notes`. `runway_note` has the
   lengths, the money and the burn in words.
+- **`within_budgets` has the three again**, as they would be if every portfolio
+  with a budget kept to it; what has no budget counts by what is spent. When there
+  is a budget give both and say which is which. It has no number, and
+  `unknown_reason` says why, while a portfolio without a budget has spending that
+  is not known, or accounts that are not read and may have some.
 - **Each length has its own status.** Only `KNOWN` comes with a number. The others
   carry `why` instead, and none of them means zero months: `BURN_UNKNOWN`,
   `INCOME_COVERS` (the money does not run down), `ZERO_BURN` (more often spending

@@ -45,6 +45,10 @@ func (h *Handler) GetSpendingReport(ctx context.Context, req *connect.Request[ap
 	if err != nil {
 		return nil, err
 	}
+	coverage, err := h.readSpendingCoverage(ctx, scope)
+	if err != nil {
+		return nil, toConnectError(err)
+	}
 	var categories []*entity.ExpenseCategory
 	for _, part := range scope.over.parts {
 		of, err := h.store.ListExpenseCategories(ctx, part.ownerID)
@@ -53,31 +57,31 @@ func (h *Handler) GetSpendingReport(ctx context.Context, req *connect.Request[ap
 		}
 		categories = append(categories, of...)
 	}
-	return connect.NewResponse(spendingReportToProto(s, scope, categories)), nil
+	out := spendingReportToProto(s, scope, categories)
+	out.Unread, out.Gaps = coverage.unread, periodGaps(from, to, time.Now(), coverage)
+	out.Warnings = append(out.Warnings, coverage.warnings...)
+	return connect.NewResponse(out), nil
 }
 
-// GetBurn returns the observed monthly spending and the figure set by hand,
-// and says which applies: the one set by hand whenever there is one.
+// GetBurn returns the observed monthly spending, or says why there is none.
 func (h *Handler) GetBurn(ctx context.Context, req *connect.Request[apiv1.GetBurnRequest]) (*connect.Response[apiv1.GetBurnResponse], error) {
 	user, err := h.spendingCaller(ctx)
 	if err != nil {
 		return nil, err
 	}
+	if req.Msg.PortfolioId != nil && len(req.Msg.GetExceptPortfolioIds()) > 0 {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("portfolio_id and except_portfolio_ids exclude each other"))
+	}
 	scope, err := h.spendingScopeOf(ctx, user.ID, req.Msg.PortfolioId, req.Msg.GetIncludeExcludedPortfolios())
 	if err != nil {
 		return nil, err
 	}
+	scope.over.drop(req.Msg.GetExceptPortfolioIds())
 	if scope.quoteAssetID, err = h.displayAsset(ctx, req.Msg.GetQuoteAssetId()); err != nil {
 		return nil, err
 	}
 
 	now := time.Now()
-	var manual manualBurn
-	if !scope.over.one {
-		if manual, err = h.readManualBurn(ctx, scope.quoteAssetID, now); err != nil {
-			return nil, err
-		}
-	}
 	coverage, err := h.readSpendingCoverage(ctx, scope)
 	if err != nil {
 		return nil, toConnectError(err)
@@ -88,7 +92,13 @@ func (h *Handler) GetBurn(ctx context.Context, req *connect.Request[apiv1.GetBur
 		return nil, err
 	}
 	observed := buildObservedBurn(s.report, months, coverageGaps(months, coverage.histories, coverage.firstEvent))
-	return connect.NewResponse(burnToProto(observed, manual, coverage, s, scope)), nil
+	out := burnToProto(observed, coverage, s, scope)
+	out.ReadInFull = coverage.readInFull(monthOf(now))
+	out.Portfolios = scope.over.toProto()
+	if !scope.over.one {
+		out.Warnings = append(out.Warnings, h.oldFigureNote(ctx)...)
+	}
+	return connect.NewResponse(out), nil
 }
 
 // spendingCaller is the user whose spending is reported: always the caller,
@@ -514,60 +524,27 @@ func (h *Handler) addWalletCoverage(ctx context.Context, a *entity.Account, out 
 	return nil
 }
 
-// manualBurn is the figure set by hand. override is nil when none is set;
-// reason says why a set one has no value in the display currency.
-type manualBurn struct {
-	override *burn.Override
-	monthly  decimal.Decimal
-	reason   string
-}
-
-// readManualBurn reads the caller's override and values it at today's rate. A
-// setting that cannot be read is an error and not an absence: the caller chose a
-// figure, and the observed one must not quietly take its place.
-func (h *Handler) readManualBurn(ctx context.Context, quoteAssetID string, now time.Time) (manualBurn, error) {
+// oldFigureNote says that a monthly figure this person once set by hand is kept
+// and applies no longer: whose budget it should become is theirs to say. It is a
+// word beside the figures, so one that cannot be read is logged and holds
+// nothing back.
+func (h *Handler) oldFigureNote(ctx context.Context) []string {
 	if h.setClient == nil {
-		return manualBurn{}, nil
+		return nil
 	}
 	resp, err := h.setClient.GetSetting(ctx, connect.NewRequest(&apiv1.GetSettingRequest{Key: burn.SettingKey}))
-	if connect.CodeOf(err) == connect.CodeNotFound {
-		return manualBurn{}, nil
-	}
 	if err != nil {
-		return manualBurn{}, connect.NewError(connect.CodeInternal, fmt.Errorf("read the burn setting: %w", err))
+		if connect.CodeOf(err) != connect.CodeNotFound {
+			h.log.WarnContext(ctx, "monthly figure set by hand not read", "error", err)
+		}
+		return nil
 	}
-	override, err := burn.ParseOverride([]byte(resp.Msg.GetSetting().GetValue()))
-	if err != nil {
-		return manualBurn{}, connect.NewError(connect.CodeFailedPrecondition, err)
+	figure := burn.OldFigure([]byte(resp.Msg.GetSetting().GetValue()))
+	if figure == "" {
+		return nil
 	}
-	if override == nil {
-		return manualBurn{}, nil
-	}
-
-	out := manualBurn{override: override}
-	currencyID, err := quoting.ResolveQuote(ctx, h.mdClient, override.Currency)
-	if connect.CodeOf(err) == connect.CodeNotFound {
-		out.reason = fmt.Sprintf("currency %s is not in the catalogue", override.Currency)
-		return out, nil
-	}
-	if err != nil {
-		return manualBurn{}, err
-	}
-	assets, err := h.assetsByID(ctx, []string{currencyID})
-	if err != nil {
-		return manualBurn{}, err
-	}
-	prices, err := h.datedPricesOf(ctx, assets, quoteAssetID, now, now)
-	if err != nil {
-		return manualBurn{}, err
-	}
-	unit, ok := prices.at(currencyID, now)
-	if !ok {
-		out.reason = fmt.Sprintf("%s has no current rate to the display currency", override.Currency)
-		return out, nil
-	}
-	out.monthly = override.Monthly.Mul(unit).Round(incomeValueDecimals)
-	return out, nil
+	return []string{fmt.Sprintf("the monthly figure once set by hand (%s) is kept but no longer applies: the burn is what is observed; "+
+		"set it as the budget of a portfolio (SetBudget), and write {} to the setting %s to drop it", figure, burn.SettingKey)}
 }
 
 // spendingCents is a value as the API carries it: an integer scaled by
@@ -630,12 +607,11 @@ func unvaluedToProto(s spending) []*apiv1.UnvaluedSpending {
 	return out
 }
 
-func burnToProto(observed observedBurn, manual manualBurn, coverage spendingCoverage, s spending, scope spendingScope) *apiv1.GetBurnResponse {
+func burnToProto(observed observedBurn, coverage spendingCoverage, s spending, scope spendingScope) *apiv1.GetBurnResponse {
 	out := &apiv1.GetBurnResponse{
 		QuoteAssetId: scope.quoteAssetID, ValueDecimals: incomeValueDecimals,
 		CoveredMonths:              int32(observed.covered), // #nosec G115 -- at most burnWindowMonths
 		ObservedUnknownReason:      observed.reason,
-		ManualUnknownReason:        manual.reason,
 		Unvalued:                   unvaluedToProto(s),
 		Unread:                     coverage.unread,
 		IncludesExcludedPortfolios: scope.includeExcluded,
@@ -663,19 +639,9 @@ func burnToProto(observed observedBurn, manual manualBurn, coverage spendingCove
 			out.ObservedPossibleSwapValue = new(spendingCents(swaps.DivRound(decimal.NewFromInt(int64(observed.covered)), incomeValueDecimals)))
 		}
 	}
-	if manual.override != nil {
-		out.ManualAmount, out.ManualCurrency = manual.override.Monthly.String(), manual.override.Currency
-		if manual.reason == "" {
-			out.ManualMonthlyValue = new(spendingCents(manual.monthly))
-		}
-	}
-	switch {
-	case out.ManualMonthlyValue != nil:
-		out.Source, out.MonthlyValue = apiv1.BurnSource_BURN_SOURCE_MANUAL, out.ManualMonthlyValue
-	case manual.override == nil && observed.known:
+	out.Source = apiv1.BurnSource_BURN_SOURCE_UNKNOWN
+	if observed.known {
 		out.Source, out.MonthlyValue = apiv1.BurnSource_BURN_SOURCE_OBSERVED, out.ObservedMonthlyValue
-	default:
-		out.Source = apiv1.BurnSource_BURN_SOURCE_UNKNOWN
 	}
 	for _, m := range observed.months {
 		month := &apiv1.BurnMonth{

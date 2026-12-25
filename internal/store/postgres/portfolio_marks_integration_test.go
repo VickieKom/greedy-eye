@@ -4,6 +4,7 @@ package postgres
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -34,6 +35,7 @@ func (f *sharedFixture) figures(t *testing.T, u *entity.User) *apiv1.GetRunwayRe
 	t.Helper()
 	runway := f.runway(t, u, nil)
 	runway.CalculatedAt, runway.Burn.Warnings, runway.Burn.Unread = nil, nil, nil
+	runway.Burn.Portfolios = nil // what is one's own is another's shared
 	for _, m := range runway.Burn.Months {
 		m.Gaps = nil
 	}
@@ -131,9 +133,23 @@ func TestMarks_SpendingGoesWithTheRunway(t *testing.T) {
 
 	f.marks(t, f.user, f.aside.ID, new(false), new(true))
 	gotReport, gotBurn = f.spent(t, f.user)
+	assert.Equal(t, []string{"main false", "aside false"}, countedNames(gotBurn.Portfolios))
+	held, err := f.handler.GetLiquidity(f.as(f.user), connect.NewRequest(&apiv1.GetLiquidityRequest{QuoteAssetId: &f.usd.ID}))
+	require.NoError(t, err)
+	assert.Equal(t, countedNames(gotBurn.Portfolios), countedNames(held.Msg.Portfolios), "one set")
+	f.marks(t, f.partner, f.main.ID, nil, new(true))
+	_, theirs := f.spent(t, f.partner)
+	assert.Equal(t, []string{"main true"}, countedNames(theirs.Portfolios))
 	assert.Equal(t, "607000", gotReport.Value)
 	assert.NotEqual(t, burn.GetObservedMonthlyValue(), gotBurn.GetObservedMonthlyValue())
 	assert.NotEqual(t, money, f.figures(t, f.user).TotalValue)
+}
+
+func countedNames(portfolios []*apiv1.CountedPortfolio) (out []string) {
+	for _, p := range portfolios {
+		out = append(out, fmt.Sprintf("%s %t", p.Name, p.Shared))
+	}
+	return out
 }
 
 // The burn names to a guest the accounts of the portfolio, without the number a
@@ -212,6 +228,7 @@ func TestMarks_SameSetSameFigures(t *testing.T) {
 	ownerReport, _ := f.spent(t, f.user)
 	partnerReport, _ := f.spent(t, f.partner)
 	assert.Equal(t, "616000", ownerReport.Value, "6000 and what was spent from the partner's")
+	ownerReport.Unread, ownerReport.Gaps, partnerReport.Unread, partnerReport.Gaps = nil, nil, nil, nil // told to the owner only
 	requireEqual(t, ownerReport, partnerReport, "spending")
 
 	ownerMap, partnerMap := f.balance(t, f.user), f.balance(t, f.partner)
@@ -392,6 +409,35 @@ func TestMarks_DepthOfAPortfolioThatCountsNowhere(t *testing.T) {
 	assert.Equal(t, 2, thin(f.value(t, f.partner).Coverage))
 }
 
+// A portfolio that counts nowhere is weighed with the money that does, and not only
+// with itself: each half is small enough for the market, and the two are not.
+func TestMarks_DepthOfTheUncountedWithTheCounted(t *testing.T) {
+	f := newSharedFixture(t)
+	coin := f.coin(t, "Halves")
+	f.hold(t, f.hot, coin, "30000", entity.LiquidityLiquid)
+	f.hold(t, f.cold, coin, "30000", entity.LiquidityLiquid) // aside has the flag
+	want := f.thinRows(t, map[string]*entity.Asset{f.cold.ID: coin})
+	thin := func(c *apiv1.ValuationCoverage) (out []string) {
+		for _, u := range c.Unpriced {
+			if u.Reason == apiv1.UnpricedReason_UNPRICED_REASON_THIN_MARKET {
+				out = append(out, u.HoldingId)
+			}
+		}
+		return out
+	}
+	value := func(id string) *apiv1.ValuationCoverage {
+		resp, err := f.handler.CalculatePortfolioValue(f.owner(), connect.NewRequest(&apiv1.CalculatePortfolioValueRequest{PortfolioId: id, QuoteAssetId: f.usd.ID}))
+		require.NoError(t, err)
+		return resp.Msg.Coverage
+	}
+	assert.Equal(t, want, thin(value(f.aside.ID)), "value")
+	assert.Empty(t, thin(value(f.main.ID)), "the counted one is weighed without it")
+	drawn, err := f.analytics.GetHeatmap(f.owner(), connect.NewRequest(&apiv1.GetHeatmapRequest{
+		Scope: apiv1.HeatmapScope_HEATMAP_SCOPE_PORTFOLIO, ScopeId: f.aside.ID, QuoteAssetId: f.usd.ID}))
+	require.NoError(t, err)
+	assert.Equal(t, want, thin(drawn.Msg.Coverage), "heatmap")
+}
+
 // What is asked for by where it counts has no other scope.
 func TestListHoldings_OmitUncountedAlone(t *testing.T) {
 	f := newSharedFixture(t)
@@ -477,10 +523,7 @@ func TestSpendingOfOnePortfolio(t *testing.T) {
 	at := f.months[1].AddDate(0, 0, 9)
 	f.spend(t, f.hot.ID, "0xshop", "30", at, "", "")
 	f.spend(t, f.manual.ID, "0xshop", "60", at, entity.ExpenseSpend, f.food)
-	for _, u := range []*entity.User{f.user, f.partner} {
-		_, err := f.settings.SetSetting(f.as(u), connect.NewRequest(&apiv1.SetSettingRequest{Key: "burn.v1", Value: `{"monthly_amount": "7", "currency": "` + f.usd.ID + `"}`}))
-		require.NoError(t, err)
-	}
+	f.oldFigure(t, `{"monthly_amount": "7", "currency": "USD"}`)
 	f.marks(t, f.user, f.main.ID, new(false), new(false))
 	of := func(u *entity.User) (*apiv1.GetSpendingReportResponse, *apiv1.GetBurnResponse) {
 		t.Helper()
@@ -494,8 +537,10 @@ func TestSpendingOfOnePortfolio(t *testing.T) {
 	report, burn := of(f.user)
 	assert.Equal(t, "603000", report.Value, "without the account outside the portfolio")
 	assert.Equal(t, "100500", burn.GetMonthlyValue())
-	assert.Empty(t, burn.ManualAmount)
+	assert.NotContains(t, strings.Join(burn.Warnings, " "), "set by hand", "that is one person's and not the portfolio's")
 	guestReport, guestBurn := of(f.partner)
+	assert.Empty(t, report.Unread)
+	assert.Empty(t, report.Gaps)
 	requireEqual(t, report, guestReport, "report")
 	requireEqual(t, burn, guestBurn, "burn")
 

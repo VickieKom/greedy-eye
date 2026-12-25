@@ -74,6 +74,24 @@ func (c counted) all() AccountSet {
 	return out
 }
 
+// toProto names the portfolios counted, for whoever adds a figure to these. One
+// the caller named is not told back to them.
+func (c counted) toProto() []*apiv1.CountedPortfolio {
+	if c.one {
+		return nil
+	}
+	var out []*apiv1.CountedPortfolio
+	for _, part := range c.parts {
+		for _, id := range part.set.PortfolioIDs {
+			p := part.portfolios[id]
+			row := &apiv1.CountedPortfolio{Id: id, Name: p.Name, Shared: part.foreign}
+			row.BudgetAmount, row.BudgetCurrencyAssetId = budgetToProto(p.Budget)
+			out = append(out, row)
+		}
+	}
+	return out
+}
+
 // lostNote says that a figure is not over the portfolios the person marked.
 func (c counted) lostNote() []string {
 	if len(c.lost) == 0 {
@@ -90,6 +108,21 @@ func (c *counted) add(p *entity.Portfolio, foreign bool) {
 	}
 	c.parts[i].set.PortfolioIDs = append(c.parts[i].set.PortfolioIDs, p.ID)
 	c.parts[i].portfolios[p.ID] = p
+}
+
+// drop leaves the portfolios out; one that is not counted anyway changes nothing.
+func (c *counted) drop(portfolioIDs []string) {
+	for i := range c.parts {
+		part := &c.parts[i]
+		for _, id := range portfolioIDs {
+			delete(part.portfolios, id)
+		}
+		part.set.PortfolioIDs = slices.DeleteFunc(part.set.PortfolioIDs, func(id string) bool { return part.portfolios[id] == nil })
+	}
+	// What is left of a person's part may be the accounts in no portfolio.
+	c.parts = slices.DeleteFunc(c.parts, func(p countedPart) bool {
+		return len(p.set.PortfolioIDs) == 0 && p.set.WithoutPortfolioOf == ""
+	})
 }
 
 func inTotal(m marks.Mark) bool  { return m.InTotal }

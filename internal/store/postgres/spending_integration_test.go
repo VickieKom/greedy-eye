@@ -9,7 +9,6 @@ import (
 
 	"connectrpc.com/connect"
 	apiv1 "github.com/foxcool/greedy-eye/api/v1"
-	"github.com/foxcool/greedy-eye/internal/burn"
 	"github.com/foxcool/greedy-eye/internal/entity"
 	"github.com/foxcool/greedy-eye/internal/middleware"
 	settingsservice "github.com/foxcool/greedy-eye/internal/service/settings"
@@ -128,9 +127,10 @@ func (f *spendingFixture) burn(t *testing.T, u *entity.User, includeExcluded *bo
 	return resp.Msg
 }
 
-func (f *spendingFixture) setBurn(t *testing.T, value string) {
+// oldFigure stores a monthly figure as an earlier version did.
+func (f *spendingFixture) oldFigure(t *testing.T, value string) {
 	t.Helper()
-	_, err := f.settings.SetSetting(f.owner(), connect.NewRequest(&apiv1.SetSettingRequest{Key: burn.SettingKey, Value: value}))
+	_, err := NewSettingsStore(testDB.Pool).SetUserSetting(f.ctx, &entity.UserSetting{UserID: f.user.ID, Key: "burn.v1", Value: value})
 	require.NoError(t, err)
 }
 
@@ -335,10 +335,8 @@ func TestSpending_StablecoinWithoutARateIsAGap(t *testing.T) {
 	assert.True(t, got.Unvalued[0].PriceGap)
 }
 
-// TestGetBurn_ObservedAndOverrideTogether: the observed average and the figure
-// set by hand come back side by side with the one that applies named, and
-// removing the override gives the observed one back.
-func TestGetBurn_ObservedAndOverrideTogether(t *testing.T) {
+// TestGetBurn_Observed: the average, its unclassified part and the one-offs apart.
+func TestGetBurn_Observed(t *testing.T) {
 	f := newSpendingFixture(t)
 	f.history(t)
 	f.spend(t, f.hot.ID, "0xotc", "3000", f.months[3].AddDate(0, 0, 10), "", "")
@@ -351,54 +349,33 @@ func TestGetBurn_ObservedAndOverrideTogether(t *testing.T) {
 	assert.Equal(t, "50000", observed.GetObservedUnclassifiedValue())
 	assert.Equal(t, "0.3333", observed.GetObservedUnclassifiedShare())
 	assert.Equal(t, int32(6), observed.CoveredMonths)
-	assert.Nil(t, observed.ManualMonthlyValue)
 	require.Len(t, observed.Months, 6)
 	assert.Equal(t, "900000", observed.Months[4].OneOffValue)
-
-	f.price(t, f.usdt.ID, "test", "0.5", time.Now().Add(-time.Hour))
-	f.setBurn(t, `{"monthly_amount":"5000","currency":"`+f.usdt.ID+`"}`)
-	both := f.burn(t, f.user, nil)
-	assert.Equal(t, apiv1.BurnSource_BURN_SOURCE_MANUAL, both.Source)
-	assert.Equal(t, "250000", both.GetMonthlyValue(), "valued at today's rate")
-	assert.Equal(t, "250000", both.GetManualMonthlyValue())
-	assert.Equal(t, "5000", both.ManualAmount)
-	assert.Equal(t, "150000", both.GetObservedMonthlyValue(), "the observed one stays visible")
-
-	f.setBurn(t, `{}`)
-	assert.Equal(t, apiv1.BurnSource_BURN_SOURCE_OBSERVED, f.burn(t, f.user, nil).Source)
 }
 
-// TestGetBurn_OverrideThatCannotApply: a figure set by hand that has no value
-// today, or cannot be read, is never replaced by the observed one in silence.
-func TestGetBurn_OverrideThatCannotApply(t *testing.T) {
+// TestGetBurn_OldFigure: a monthly figure set by hand before budgets is kept and
+// named and makes no figure, whatever it is, until its owner clears it.
+func TestGetBurn_OldFigure(t *testing.T) {
 	f := newSpendingFixture(t)
 	f.history(t)
-
-	unrated, err := f.assets.CreateAsset(f.ctx, &entity.Asset{Symbol: "SPDTHB", Name: "Spending THB", Type: entity.AssetTypeForex})
-	require.NoError(t, err)
-	for name, tc := range map[string]struct{ currency, reason string }{
-		"no rate":          {unrated.ID, "no current rate"},
-		"unknown currency": {"NOSUCH", "not in the catalogue"},
+	before := f.burn(t, f.user, nil)
+	for value, says := range map[string]string{
+		`{"monthly_amount":"90000","currency":"NOSUCH"}`: "90000 NOSUCH",
+		`{"monthly_amount":"a lot"}`:                     "a lot",
 	} {
-		t.Run(name, func(t *testing.T) {
-			f.setBurn(t, `{"monthly_amount":"90000","currency":"`+tc.currency+`"}`)
-			got := f.burn(t, f.user, nil)
-			assert.Equal(t, apiv1.BurnSource_BURN_SOURCE_UNKNOWN, got.Source)
-			assert.Nil(t, got.MonthlyValue)
-			assert.Contains(t, got.ManualUnknownReason, tc.reason)
-			assert.Equal(t, "90000", got.ManualAmount)
-			assert.Equal(t, "100000", got.GetObservedMonthlyValue())
-		})
+		f.oldFigure(t, value)
+		got := f.burn(t, f.user, nil)
+		require.Len(t, got.Warnings, len(before.Warnings)+1)
+		note := got.Warnings[len(before.Warnings)]
+		assert.Contains(t, note, says)
+		assert.Contains(t, note, "SetBudget")
+		got.Warnings = before.Warnings
+		requireEqual(t, before, got, "nothing else changes")
+		assert.NotContains(t, f.burn(t, f.otherUser(t), nil).Warnings, note, "it is its owner's")
 	}
-
-	t.Run("a stored value that cannot be read", func(t *testing.T) {
-		_, err := NewSettingsStore(testDB.Pool).SetUserSetting(f.ctx, &entity.UserSetting{
-			UserID: f.user.ID, Key: burn.SettingKey, Value: `{"monthly_amount":"a lot"}`,
-		})
-		require.NoError(t, err)
-		_, err = f.handler.GetBurn(f.owner(), connect.NewRequest(&apiv1.GetBurnRequest{QuoteAssetId: &f.usd.ID}))
-		assert.Equal(t, connect.CodeFailedPrecondition, connect.CodeOf(err))
-	})
+	_, err := f.settings.SetSetting(f.owner(), connect.NewRequest(&apiv1.SetSettingRequest{Key: "burn.v1", Value: `{}`}))
+	require.NoError(t, err)
+	assert.Equal(t, before.Warnings, f.burn(t, f.user, nil).Warnings)
 }
 
 // TestGetBurn_Coverage: which months count is read off the cursors, and a
@@ -530,11 +507,11 @@ func TestSpending_ExcludedPortfolio(t *testing.T) {
 }
 
 // TestSpending_OwnerOnly: another user, an administrator at that, sees none of
-// the owner's spending, override or accounts, and nobody without a user does.
+// the owner's spending, old figure or accounts, and nobody without a user does.
 func TestSpending_OwnerOnly(t *testing.T) {
 	f := newSpendingFixture(t)
 	f.history(t)
-	f.setBurn(t, `{"monthly_amount":"5000","currency":"`+f.usd.ID+`"}`)
+	f.oldFigure(t, `{"monthly_amount":"5000","currency":"USD"}`)
 	other := f.otherUser(t)
 
 	report := f.report(t, other, f.months[0], time.Now(), boolp(true))
@@ -544,7 +521,6 @@ func TestSpending_OwnerOnly(t *testing.T) {
 
 	got := f.burn(t, other, boolp(true))
 	assert.Equal(t, apiv1.BurnSource_BURN_SOURCE_UNKNOWN, got.Source)
-	assert.Empty(t, got.ManualAmount)
 	assert.Empty(t, got.Unread)
 	assert.Zero(t, got.CoveredMonths)
 
